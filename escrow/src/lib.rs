@@ -208,7 +208,9 @@ mod keys;
 mod fixtures;
 
 #[cfg(any(test, feature = "testutils"))]
-pub use fixtures::{DefaultMockToken, MOCK_TOKEN_DEFAULT_BALANCE};
+pub use fixtures::{
+    register_mock_token_if_needed, DefaultMockToken, MOCK_TOKEN_DEFAULT_BALANCE,
+};
 
 /// Compatibility defaults for older allowlist-limit tests and admin helpers.
 pub const DEFAULT_ALLOWLIST_LIMIT: u32 = 100;
@@ -1893,6 +1895,16 @@ pub enum DataKey {
     ///
     /// **Additive key (ADR-007):** appended to preserve existing key discriminants.
     InvestorTotalDeposited(Address),
+    /// Per-investor original lock duration (seconds) selected on the first deposit.
+    /// **Persistent** storage. Absent ⇒ `0` (no lock commitment).
+    ///
+    /// **Additive key (ADR-007):** appended to preserve existing key discriminants.
+    InvestorCommittedLockSecs(Address),
+    /// Instance-storage batch of SME collateral commitments from the most recent
+    /// [`StarfundEscrow::record_sme_collateral_commitment_batch`] call. Absent ⇒ empty batch.
+    ///
+    /// **Additive key (ADR-007):** appended to preserve existing key discriminants.
+    SmeCollateralCommitmentBatch,
 }
 
 // --- Data types ---
@@ -5206,7 +5218,7 @@ impl StarfundEscrow {
     ///   account has no recorded deposit history.
     ///
     /// Pure read: no auth, no storage writes.
-    pub fn get_total_deposited_with_provenance(env: Env, investor: Address) -> DepositTotalView {
+    pub fn get_deposit_total_view(env: Env, investor: Address) -> DepositTotalView {
         let total_key = keys::investor_total_deposited(investor.clone());
         if let Some(total) = env.storage().persistent().get::<_, i128>(&total_key) {
             return DepositTotalView {
@@ -10871,12 +10883,13 @@ impl StarfundEscrow {
     /// Diagnostic classification of an investor's claim marker
     /// (`DataKey::InvestorClaimed`) for operator runbooks.
     ///
-    /// A fresh investor without a claim marker is reported as
-    /// [`InvestorKeyState::AbsentOptional`] — never as proven expired. When the
-    /// key is absent but archival state cannot be confirmed from ledger evidence
-    /// the result is [`InvestorKeyState::UnknownArchival`]. Only when the caller
-    /// supplies ledger evidence (`archival_confirmed = true`) is the key reported
-    /// as [`InvestorKeyState::ConfirmedExpired`].
+    /// When the claim marker exists in persistent storage, the function returns
+    /// [`InvestorKeyState::Present`]. When the key is absent and archival state
+    /// cannot be confirmed from ledger evidence (`archival_confirmed = false`),
+    /// the result is [`InvestorKeyState::UnknownArchival`] — never proven
+    /// expired. Only when the key is absent and the caller supplies ledger
+    /// evidence (`archival_confirmed = true`) is the key reported as
+    /// [`InvestorKeyState::ConfirmedExpired`].
     ///
     /// This is a pure read: no authorization, no storage writes.
     pub fn classify_investor_claim_key(
@@ -10886,8 +10899,7 @@ impl StarfundEscrow {
     ) -> InvestorKeyState {
         let key = DataKey::InvestorClaimed(investor);
         if env.storage().persistent().has(&key) {
-            // Present: the key exists, so it is neither absent nor expired.
-            return InvestorKeyState::AbsentOptional;
+            return InvestorKeyState::Present;
         }
         if archival_confirmed {
             InvestorKeyState::ConfirmedExpired
@@ -10951,9 +10963,10 @@ pub const MAX_CALLBACK_PAGE_LIMIT: u32 = 50;
 
 /// Classification of an investor storage key for operator diagnostics.
 ///
-/// Distinguishes a key that was **never created** (optional key absence) from a
-/// key whose archival state cannot be confirmed from ledger evidence, and from a
-/// key that is **proven** expired by ledger evidence.
+/// Distinguishes a key that is **present** in persistent storage, a key that was
+/// **never created** (optional key absence), a key whose archival state cannot be
+/// confirmed from ledger evidence, and a key that is **proven** expired by ledger
+/// evidence.
 #[contracttype]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvestorKeyState {
@@ -10965,6 +10978,8 @@ pub enum InvestorKeyState {
     UnknownArchival,
     /// The key is absent **and** ledger evidence confirms archival/expiry.
     ConfirmedExpired,
+    /// The key exists in persistent storage.
+    Present,
 }
 
 /// Read-only view of the active payer recovery proposal returned by
@@ -11021,7 +11036,7 @@ pub struct ReconciliationView {
 }
 
 /// Provenance of the cumulative total returned by
-/// [`StarfundEscrow::get_total_deposited_with_provenance`].
+/// [`StarfundEscrow::get_deposit_total_view`].
 #[contracttype]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DepositTotalProvenance {
@@ -11034,7 +11049,7 @@ pub enum DepositTotalProvenance {
     Unknown = 2,
 }
 
-/// Read-only view returned by [`StarfundEscrow::get_total_deposited_with_provenance`].
+/// Read-only view returned by [`StarfundEscrow::get_deposit_total_view`].
 ///
 /// Carries the same numeric `total` as [`StarfundEscrow::get_total_deposited`] plus
 /// the [`DepositTotalProvenance`] that explains how it was derived.
@@ -11232,6 +11247,8 @@ mod callback_diagnostics_tests {
                 false,
             );
             assert_eq!(state, InvestorKeyState::UnknownArchival);
+            assert_ne!(state, InvestorKeyState::ConfirmedExpired);
+            assert_ne!(state, InvestorKeyState::Present);
         });
     }
 
@@ -11243,12 +11260,19 @@ mod callback_diagnostics_tests {
             env.storage()
                 .persistent()
                 .set(&DataKey::InvestorClaimed(investor.clone()), &true);
-            let state = StarfundEscrow::classify_investor_claim_key(
+            let state_unconfirmed = StarfundEscrow::classify_investor_claim_key(
                 env.clone(),
-                investor,
+                investor.clone(),
                 false,
             );
-            assert_eq!(state, InvestorKeyState::AbsentOptional);
+            assert_eq!(state_unconfirmed, InvestorKeyState::Present);
+
+            let state_confirmed = StarfundEscrow::classify_investor_claim_key(
+                env.clone(),
+                investor,
+                true,
+            );
+            assert_eq!(state_confirmed, InvestorKeyState::Present);
         });
     }
 
@@ -11257,12 +11281,19 @@ mod callback_diagnostics_tests {
         let env = Env::default();
         with_contract(&env, |_| {
             let investor = Address::generate(&env);
-            let state = StarfundEscrow::classify_investor_claim_key(
+            let without_evidence = StarfundEscrow::classify_investor_claim_key(
+                env.clone(),
+                investor.clone(),
+                false,
+            );
+            assert_eq!(without_evidence, InvestorKeyState::UnknownArchival);
+
+            let with_evidence = StarfundEscrow::classify_investor_claim_key(
                 env.clone(),
                 investor,
                 true,
             );
-            assert_eq!(state, InvestorKeyState::ConfirmedExpired);
+            assert_eq!(with_evidence, InvestorKeyState::ConfirmedExpired);
         });
     }
 
@@ -11506,5 +11537,50 @@ mod escrow_error_uniqueness_tests {
                 "duplicate EscrowError discriminant {code} for {variant:?}"
             );
         }
+    }
+}
+
+mod deposit_total_view_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    fn with_contract<R>(env: &Env, f: impl FnOnce(&Address) -> R) -> R {
+        let contract_id = env.register(StarfundEscrow, ());
+        env.as_contract(&contract_id, || f(&contract_id))
+    }
+
+    #[test]
+    fn get_deposit_total_view_returns_all_provenance_variants() {
+        let env = Env::default();
+        with_contract(&env, |_| {
+            let recorded = Address::generate(&env);
+            let fallback = Address::generate(&env);
+            let unknown = Address::generate(&env);
+
+            env.storage()
+                .persistent()
+                .set(&keys::investor_total_deposited(recorded.clone()), &2_500i128);
+            env.storage()
+                .persistent()
+                .set(&keys::investor_contribution(recorded.clone()), &1_000i128);
+
+            env.storage()
+                .persistent()
+                .set(&keys::investor_contribution(fallback.clone()), &1_000i128);
+
+            let recorded_view = StarfundEscrow::get_deposit_total_view(env.clone(), recorded);
+            assert_eq!(recorded_view.total, 2_500i128);
+            assert_eq!(recorded_view.provenance, DepositTotalProvenance::Recorded);
+
+            let fallback_view = StarfundEscrow::get_deposit_total_view(env.clone(), fallback);
+            assert_eq!(fallback_view.total, 1_000i128);
+            assert_eq!(fallback_view.provenance, DepositTotalProvenance::Fallback);
+
+            let unknown_view = StarfundEscrow::get_deposit_total_view(env.clone(), unknown);
+            assert_eq!(unknown_view.total, 0i128);
+            assert_eq!(unknown_view.provenance, DepositTotalProvenance::Unknown);
+        });
+    }
+}
     }
 }
